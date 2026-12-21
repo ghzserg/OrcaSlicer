@@ -1,0 +1,67 @@
+name: Diagnose tree support crash
+on:
+  workflow_dispatch:
+    inputs:
+      project_url:
+        description: HTTPS download URL for reproduction 3MF
+        required: true
+        type: string
+      run_id:
+        description: Existing upstream build run
+        default: '50753859885'
+        type: string
+      portable_artifact:
+        default: '17418491356'
+        type: string
+      pdb_artifact:
+        default: '17418685984'
+        type: string
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Fetch existing binaries and project
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_ARTIFACT_TOKEN }}
+          PROJECT_URL: ${{ inputs.project_url }}
+          PORTABLE_ID: ${{ inputs.portable_artifact }}
+          PDB_ID: ${{ inputs.pdb_artifact }}
+        run: |
+          New-Item -ItemType Directory -Force app,pdb,report | Out-Null
+          if (-not $env:GH_TOKEN) { throw "Set UPSTREAM_ARTIFACT_TOKEN with Actions read access" }
+          foreach ($item in @(@{id=$env:PORTABLE_ID;dir='app'},@{id=$env:PDB_ID;dir='pdb'})) {
+            gh api "repos/OrcaSlicer/OrcaSlicer/actions/artifacts/$($item.id)/zip" > "$($item.dir).zip"
+            if ($LASTEXITCODE) { throw "Artifact download failed" }
+            Expand-Archive "$($item.dir).zip" $item.dir
+          }
+          Get-ChildItem pdb -Recurse -Filter *.7z | ForEach-Object { & 7z x $_.FullName "-o$PWD/pdb" -y }
+          Invoke-WebRequest -Uri $env:PROJECT_URL -OutFile project.3mf
+      - name: Diagnose with Page Heap and CDB
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem app -Recurse -Filter orca-slicer.exe | Select-Object -First 1
+          if (-not $exe) { throw "Orca executable not found" }
+          $debug = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64"
+          if (-not (Test-Path "$debug\cdb.exe")) {
+            choco install windows-sdk-10-version-2004-windbg -y --no-progress
+            if ($LASTEXITCODE) { throw "Debugger installation failed" }
+          }
+          $symbols = (Get-ChildItem pdb -Recurse -Filter *.pdb | ForEach-Object DirectoryName | Sort-Object -Unique) -join ';'
+          & "$debug\gflags.exe" /p /enable $exe.Name /full
+          if ($LASTEXITCODE) { throw "Page Heap setup failed" }
+          try {
+            & "$debug\cdb.exe" -o -g -G -logo "$PWD\report\debugger.log" -y "$symbols;srv*$PWD\symbols*https://msdl.microsoft.com/download/symbols" -c 'sxe av; sxe 0xc0000374; g; .ecxr; !analyze -v; kv; q' $exe.FullName --debug 5 --slice 1 --outputdir "$PWD\output" "$PWD\project.3mf"
+          } finally {
+            & "$debug\gflags.exe" /p /disable $exe.Name
+          }
+      - name: Upload diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tree-support-debugger-log
+          path: report/
+          retention-days: 3
